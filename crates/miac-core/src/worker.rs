@@ -298,6 +298,7 @@ impl WorkerLoop {
                         let error = ControllerError("写入所属连接已变化，旧操作已取消，请等待连接就绪后重试".into());
                         match cmd {
                             Command::WriteProp { name, .. } => self.write_completed(name, Err(error)),
+                            Command::ApplyPreset(_) => self.write_completed("targetTemp".into(), Err(error)),
                             _ => self.failed("控制写入", error),
                         }
                         continue;
@@ -330,18 +331,11 @@ impl WorkerLoop {
             self.failures
         ));
         // 丢掉旧连接，强制重新握手
-        if let Some(c) = self.ctrl.as_mut() {
-            c.dispose();
-        }
         self.ctrl = None;
         match self.ensure() {
             Ok(link) => {
                 self.failures = 0;
                 self.log(format!("[重连] 成功，当前通道：{}", link.label()));
-                let _ = self.tx.send(Event::Ready {
-                    link,
-                    device: self.device_summary(),
-                });
             }
             Err(e) => {
                 self.log(format!("[重连] 失败：{e}"));
@@ -355,37 +349,21 @@ impl WorkerLoop {
     /// 界面状态和 `Command::Init` 可能跨越同一个事件循环批次；如果仍复用
     /// 旧 Controller，就会出现“新名称、旧 DID”的竞态。
     fn ensure(&mut self) -> Result<ActiveLink, ControllerError> {
-        let previously_connected = self.ctrl.is_some();
-        let current = match self.creds.read_device() {
-            Some(device) => device,
-            None => {
-                if let Some(c) = self.ctrl.as_mut() {
-                    c.dispose();
-                }
-                self.ctrl = None;
-                return Err(ControllerError(
-                    "设备凭据已切换或尚未保存，请重新选择空调后再操作。".into(),
-                ));
-            }
-        };
+        // credentials_current compares the entire login transaction, including
+        // the device. Reading device.json separately can mix two generations.
         if let Some(c) = self.ctrl.as_ref() {
-            if let Some(link) = c.link {
-                if c.is_bound_to(&current) && c.credentials_current() {
-                    return Ok(link);
-                }
+            if let Some(link) = c.link.filter(|_| c.credentials_current()) {
+                return Ok(link);
             }
-        }
-        if let Some(c) = self.ctrl.as_mut() {
-            c.dispose();
         }
         self.ctrl = None;
         let mut c = Controller::new(self.creds.clone(), self.settings.transport());
         let link = c.init_transport()?;
         self.ctrl = Some(c);
         self.connection_id = self.connection_id.wrapping_add(1).max(1);
-        if previously_connected {
-            let _ = self.tx.send(Event::Ready { link, device: self.device_summary() });
-        }
+        // The UI must acknowledge every new connection ID, including recovery
+        // after a failed attempt temporarily left us without a controller.
+        let _ = self.tx.send(Event::Ready { link, device: self.device_summary() });
         Ok(link)
     }
 
@@ -401,40 +379,25 @@ impl WorkerLoop {
 
     /// 设备信息摘要。
     fn device_summary(&self) -> DeviceSummary {
-        let dir = self.creds.primary_dir().display().to_string();
-        let has_cloud_session = self.creds.read_session().is_some_and(|s| s.ready());
-        let has_thermometer = self
-            .creds
-            .read_thermometer()
-            .is_some_and(|t| !t.did.trim().is_empty());
-
-        // Ready must describe the connection that was actually initialized.
-        // Login can replace device.json while profile loading is still running.
-        let device = match self.ctrl.as_ref() {
-            Some(controller) => controller.device().cloned(),
-            None => self.creds.read_device(),
-        };
-        match device {
-            Some(d) => DeviceSummary {
-                connection_id: self.connection_id,
-                profile: self.ctrl.as_ref().map(|c| c.profile.clone()).unwrap_or_default(),
-                name: d.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| d.model.clone().unwrap_or_else(|| "米家空调".into())),
-                model: d.model.clone().unwrap_or_default(),
-                did: d.did.clone(),
-                localip: d.localip.clone(),
-                has_token: d.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
-                saved_at: d.saved_at.clone(),
-                model_matches: self.ctrl.as_ref().is_some_and(|c| c.profile.writable("on")),
-                credentials_dir: dir,
-                has_cloud_session,
-                has_thermometer,
-            },
-            None => DeviceSummary {
-                credentials_dir: dir,
-                has_cloud_session,
-                has_thermometer,
-                ..Default::default()
-            },
+        // A login may replace the files while we're loading the model. Report
+        // the device and cloud capabilities of the same bound transaction.
+        let controller = self.ctrl.as_ref().expect("Ready requires an initialized controller");
+        let d = controller.device().expect("initialized device");
+        let model = d.model.clone().unwrap_or_default();
+        DeviceSummary {
+            connection_id: self.connection_id,
+            profile: controller.profile.clone(),
+            name: d.name.clone().filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| d.model.clone().unwrap_or_else(|| "米家空调".into())),
+            model,
+            did: d.did.clone(),
+            localip: d.localip.clone(),
+            has_token: d.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            saved_at: d.saved_at.clone(),
+            model_matches: controller.profile.writable("on"),
+            credentials_dir: self.creds.primary_dir().display().to_string(),
+            has_cloud_session: controller.has_cloud_session(),
+            has_thermometer: controller.thermometer_device().is_some(),
         }
     }
 
@@ -487,22 +450,10 @@ impl WorkerLoop {
                 }
                 // Init also follows a newly selected device. Reusing the old
                 // controller would report the new name while controlling the old DID.
-                if let Some(c) = self.ctrl.as_mut() {
-                    c.dispose();
-                }
                 self.ctrl = None;
                 self.failures = 0;
-                match self.ensure() {
-                    Ok(link) => {
-                        self.failures = 0;
-                        let _ = self.tx.send(Event::Ready {
-                            link,
-                            device: self.device_summary(),
-                        });
-                    }
-                    Err(e) => {
-                        let _ = self.tx.send(Event::NotReady { reason: e.to_string() });
-                    }
+                if let Err(e) = self.ensure() {
+                    let _ = self.tx.send(Event::NotReady { reason: e.to_string() });
                 }
             }
 
@@ -622,32 +573,19 @@ impl WorkerLoop {
             }
 
             Command::ApplyPreset(t) => {
-                // Validate the input before touching/rebuilding the channel.
-                // Invalid UI input is not evidence of a stale connection.
-                if !t.is_finite() {
-                    self.failed("应用温度预设", ControllerError("温度必须是有限数值".into()));
-                    return;
+                let result = if t.is_finite() {
+                    self.ensure_write()
+                        .and_then(|_| self.ctrl.as_mut().expect("有控制器").apply_temp_preset(t))
+                } else {
+                    Err(ControllerError("温度必须是有限数值".into()))
+                };
+                if let Ok((turned_on, temp)) = result {
+                    self.failures = 0;
+                    let action = if turned_on { "已开机并设为" } else { "已设为" };
+                    self.log(format!("[预设] {action} {temp:.1} ℃"));
                 }
-                let r = self
-                    .ensure_write()
-                    .and_then(|_| self.ctrl.as_mut().expect("有控制器").apply_temp_preset(t));
-                match r {
-                    Ok((turned_on, temp)) => {
-                        self.failures = 0;
-                        let msg = if turned_on {
-                            format!("[预设] 已开机并设为 {temp:.1} ℃")
-                        } else {
-                            format!("[预设] 已设为 {temp:.1} ℃")
-                        };
-                        self.log(msg);
-                        self.write_completed("targetTemp".into(), Ok(()));
-                    }
-                    Err(e) => {
-                        // This can be validation or device-side rejection after
-                        // a successful power read; it does not prove a disconnect.
-                        self.failed("应用温度预设", e);
-                    }
-                }
+                // Both outcomes release the same in-flight temperature slot.
+                self.write_completed("targetTemp".into(), result.map(|_| ()));
             }
 
             Command::EncryptCredentials => {
@@ -721,13 +659,19 @@ mod tests {
     fn a_queued_write_is_cancelled_after_the_worker_rebuilds_its_connection() {
         let (commands, rx) = channel();
         commands.send(Envelope { command:Command::WriteProp { name:"on".into(), value:Value::Bool(true) }, connection_id:Some(1) }).unwrap();
+        commands.send(Envelope { command: Command::ApplyPreset(25.0), connection_id: Some(1) }).unwrap();
         drop(commands);
         let (events, results) = channel();
         let mut worker = WorkerLoop::new(Credentials::isolated(std::env::temp_dir().join("unused-bound-command")), Settings::default(), events);
         worker.connection_id = 2;
         worker.run(rx, &AtomicBool::new(false));
-        assert!(results.try_iter().any(|event| matches!(event,
-            Event::Wrote { ok:false, error:Some(error), .. } if error.contains("旧操作已取消"))));
+        let mut writes = results.try_iter().filter(|event| !matches!(event, Event::Log(_)));
+        for expected in ["on", "targetTemp"] {
+            assert!(matches!(writes.next(),
+                Some(Event::Wrote { name, ok: false, error: Some(error) })
+                if name == expected && error.contains("旧操作已取消")));
+        }
+        assert!(writes.next().is_none());
     }
 
     #[test]
@@ -744,7 +688,8 @@ mod tests {
         std::fs::write(&device_path, serde_json::to_vec(&old_device).unwrap()).unwrap();
 
         let creds = Credentials::isolated(&directory);
-        let mut worker = WorkerLoop::new(creds.clone(), Settings::default(), channel().0);
+        let (tx, rx) = channel();
+        let mut worker = WorkerLoop::new(creds.clone(), Settings::default(), tx);
         let mut old_controller = Controller::new(creds, Transport::Local);
         assert_eq!(old_controller.init_transport().unwrap(), ActiveLink::Local);
         assert!(old_controller.is_bound_to(&old_device));
@@ -762,10 +707,18 @@ mod tests {
         assert_eq!(controller.device().unwrap().did, "2");
         assert!(controller.is_bound_to(&new_device));
         assert!(!controller.is_bound_to(&old_device));
+        let first_id = worker.connection_id;
+        assert!(matches!(rx.try_recv(), Ok(Event::Ready { device, .. }) if device.did == "2"));
 
         std::fs::remove_file(&device_path).unwrap();
         assert!(worker.ensure().is_err(), "missing switched credentials must not reuse the old channel");
         assert!(worker.ctrl.is_none());
+        std::fs::write(&device_path, serde_json::to_vec(&old_device).unwrap()).unwrap();
+        worker.ensure().unwrap();
+        worker.ensure().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Ready { device, .. })
+            if device.did == "1" && device.connection_id != first_id && device.connection_id == worker.connection_id));
+        assert!(rx.try_recv().is_err(), "announce a recovered connection exactly once");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -816,9 +769,11 @@ mod tests {
         controller.link = Some(ActiveLink::Local);
         worker.ctrl = Some(controller);
 
-        for _ in 0..3 {
-            worker.handle(Command::ApplyPreset(f64::NAN));
-            assert!(matches!(rx.try_recv(), Ok(Event::Failed { .. })));
+        for value in [f64::NAN, f64::INFINITY, 26.0] {
+            // The finite preset fails because this worker has no bound device.
+            worker.handle(Command::ApplyPreset(value));
+            assert!(matches!(rx.try_recv(), Ok(Event::Wrote { name, ok: false, error: Some(_) })
+                if name == "targetTemp"), "every preset must release the UI's in-flight write");
         }
         assert_eq!(worker.failures, 0, "invalid write values must not be counted as transport failures");
         assert_eq!(worker.ctrl.as_ref().unwrap().link, Some(ActiveLink::Local));

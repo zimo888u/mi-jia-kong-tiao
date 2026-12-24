@@ -11,10 +11,12 @@
 //! 新格式带版本头，并把文件名纳入额外熵，避免三个凭据文件的密文互换。
 //! 旧版没有版本头的 DPAPI 密文仍可读，写入时一律升级到新格式。
 
+#[cfg(windows)]
 const LEGACY_ENTROPY: &[u8] = b"miac-app-v2-credentials";
 const FORMAT_MAGIC: &[u8] = b"MIAC-DPAPI-3\0";
 
 /// 额外熵只是公开的用途隔离值，不是隐藏在 EXE 里的密码。
+#[cfg(windows)]
 fn entropy_for(file: &str) -> Vec<u8> {
     let mut entropy = b"miac-app-v3-credentials\0".to_vec();
     entropy.extend_from_slice(file.as_bytes());

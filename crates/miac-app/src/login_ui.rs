@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use miac_core::credentials::Credentials;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use miac_core::credentials::FILE_THERMOMETER;
 use miac_core::login::{self, CloudDevice};
 use miac_core::miot;
@@ -477,6 +477,7 @@ mod tests {
         (worker, cmd_rx, evt_tx)
     }
 
+    #[cfg(windows)]
     #[test]
     fn fresh_audit_save_ac_only_clears_previous_account_sensor() {
         let creds = fake_credentials("ac-only");
@@ -491,6 +492,15 @@ mod tests {
         assert!(marker.did.is_empty(), "an encrypted no-sensor marker must block fallback to an old account");
         assert!(creds.protection_status().active_files_protected());
         assert_eq!(creds.read_session().unwrap().username, "fake-new-account");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_dpapi_never_saves_an_unprotected_login() {
+        let creds = fake_credentials("no-dpapi");
+        let error = save_credentials(&creds, &fake_session(), &[fake_ac()], 0).unwrap_err();
+        assert!(error.contains("DPAPI"));
+        assert!(!creds.primary_dir().join(miac_core::credentials::FILE_LOGIN).exists());
     }
 
     #[test]

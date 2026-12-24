@@ -1,10 +1,14 @@
 //! Native Windows repaint regression, with offline simulated device updates.
 //! cargo run -p miac-app --example window-repaint -- target/window-repaint/check
 //! Only this example's window is moved/invalidated; no credentials or device I/O.
+#[cfg(windows)]
 use slint::ComponentHandle;
+#[cfg(windows)]
 slint::include_modules!();
+#[cfg(windows)]
 #[path = "../src/window_config.rs"]
 mod window_config;
+#[cfg(windows)]
 #[path = "../src/theme_art.rs"]
 mod theme_art;
 

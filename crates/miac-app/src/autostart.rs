@@ -1,10 +1,14 @@
 //! Per-user Windows startup registration. Missing entries mean disabled;
 //! registration is written only in response to an explicit settings change.
+#[cfg(windows)]
 use std::path::Path;
 
+#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const VALUE_NAME: &str = "Miac.Desktop.v2";
 
+#[cfg(windows)]
 fn command_for(executable: &Path) -> std::io::Result<String> {
     if !executable.is_absolute() || executable.to_string_lossy().contains('"') {
         return Err(std::io::Error::other("程序路径无效，无法设置自启动"));
@@ -89,11 +93,9 @@ pub fn enabled() -> std::io::Result<bool> {
     { Ok(false) }
 }
 
+#[cfg(windows)]
 pub fn remove() -> std::io::Result<bool> {
-    #[cfg(windows)]
-    { registry::remove(RUN_KEY, VALUE_NAME) }
-    #[cfg(not(windows))]
-    { Ok(false) }
+    registry::remove(RUN_KEY, VALUE_NAME)
 }
 
 pub fn set_enabled(on: bool) -> std::io::Result<bool> {
@@ -109,11 +111,10 @@ pub fn set_enabled(on: bool) -> std::io::Result<bool> {
     { let _ = on; Err(std::io::Error::other("开机自启动目前仅支持 Windows")) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn startup_command_quotes_unicode_paths_and_limits_length() {
         assert_eq!(command_for(Path::new(r"D:\工具\米家 空调\miac-app.exe")).unwrap(),
@@ -122,7 +123,6 @@ mod tests {
         assert!(command_for(&std::path::PathBuf::from(format!("D:\\{}\\miac-app.exe", "x".repeat(260)))).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn startup_is_off_by_default_and_removal_preserves_other_values() {
         use windows_sys::Win32::System::Registry::{RegDeleteKeyExW, HKEY_CURRENT_USER, KEY_WOW64_64KEY};

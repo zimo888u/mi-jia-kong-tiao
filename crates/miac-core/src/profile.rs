@@ -1,44 +1,54 @@
 //! Model-specific MIoT capabilities. Never reuse property addresses across models.
-use std::{collections::{BTreeMap, BTreeSet}, path::Path, time::Duration};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+mod spec;
+
 use crate::miot;
+use serde_json::{json, Value};
+use spec::integer_format;
+pub use spec::{Profile, Property};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Property {
-    pub siid: u16,
-    pub piid: u16,
-    pub readable: bool,
-    pub writable: bool,
-    pub format: String,
-    pub range: Option<[f64; 3]>,
-    pub choices: Vec<(i64, String)>,
+// References point into the executable. Allocate owned data only for the
+// selected model, so callers can still edit their own Profile independently.
+struct BuiltinModel {
+    model: &'static str,
+    description: &'static str,
+    status: &'static str,
+    properties: &'static [BuiltinProperty],
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Profile {
-    pub model: String,
-    pub description: String,
-    pub spec_status: String,
-    pub properties: BTreeMap<String, Property>,
+struct BuiltinProperty {
+    name: &'static str,
+    siid: u16,
+    piid: u16,
+    readable: bool,
+    writable: bool,
+    format: &'static str,
+    range: Option<[f64; 3]>,
+    choices: &'static [(i64, &'static str)],
 }
 
-fn kind(value: &Value) -> &str {
-    value["type"].as_str().unwrap_or("").split(':').nth(3).unwrap_or("")
-}
-
-fn integer_format(format: &str) -> Option<(bool, u32)> {
-    match format {
-        "uint8" => Some((false, 8)),
-        "uint16" => Some((false, 16)),
-        "uint32" => Some((false, 32)),
-        "uint64" => Some((false, 64)),
-        "int8" => Some((true, 8)),
-        "int16" => Some((true, 16)),
-        "int32" => Some((true, 32)),
-        "int64" => Some((true, 64)),
-        _ => None,
-    }
+fn bundled_profile(model: &str) -> Option<Profile> {
+    static PROFILES: &[BuiltinModel] = include!(concat!(env!("OUT_DIR"), "/profiles.rs"));
+    let index = PROFILES.binary_search_by_key(&model, |spec| spec.model).ok()?;
+    let spec = &PROFILES[index];
+    let properties = spec.properties.iter().map(|p| {
+        let property = Property {
+            siid: p.siid,
+            piid: p.piid,
+            readable: p.readable,
+            writable: p.writable,
+            format: p.format.into(),
+            range: p.range,
+            choices: p.choices.iter().map(|&(value, label)| (value, label.into())).collect(),
+        };
+        (p.name.into(), property)
+    }).collect();
+    Some(Profile {
+        model: spec.model.into(),
+        description: spec.description.into(),
+        spec_status: spec.status.into(),
+        properties,
+    })
 }
 
 fn exact_integral_float(value: &Value) -> Option<f64> {
@@ -47,12 +57,6 @@ fn exact_integral_float(value: &Value) -> Option<f64> {
     let number = value.as_f64()?;
     (number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0)
         .then_some(number)
-}
-
-fn property_range(prop: &Value) -> Option<[f64; 3]> {
-    let values = prop["value-range"].as_array()?;
-    let range = [values.first()?.as_f64()?, values.get(1)?.as_f64()?, values.get(2)?.as_f64()?];
-    (range.iter().all(|n| n.is_finite()) && range[0] < range[1] && range[2] > 0.0).then_some(range)
 }
 
 impl Profile {
@@ -67,95 +71,7 @@ impl Profile {
     }
 
     pub fn legacy() -> Self {
-        let mut profile = Self { model: miot::EXPECT_MODEL.into(), description: "米家空调".into(), spec_status: "legacy".into(), ..Self::default() };
-        let spec = &bundled_specs()[miot::EXPECT_MODEL];
-        for &(name, (siid, piid)) in miot::PROPS {
-            let boolean = ["on", "eco", "heater", "dryer", "sleep", "favoriteOn", "horizontalSwing", "verticalSwing", "windSensation", "buzzer", "light"].contains(&name);
-            // Keep the verified addresses and Chinese labels, while enforcing
-            // the numeric contract published for this exact bundled model.
-            let published = spec["services"].as_array().into_iter().flatten()
-                .find(|service| service["iid"].as_u64() == Some(siid as u64))
-                .and_then(|service| service["properties"].as_array())
-                .and_then(|properties| properties.iter().find(|prop| prop["iid"].as_u64() == Some(piid as u64)));
-            let choices = match name {
-                "mode" => miot::MODE_NAME, "fanLevel" => miot::FAN_NAME,
-                "windDirection" => miot::WIND_NAME, "verticalPos" | "horizontalPos" => miot::POS_NAME,
-                "lightBright" => miot::BRIGHT_NAME, "coolingEffect" | "heatingEffect" => miot::EFFECT_NAME,
-                _ => &[],
-            };
-            profile.properties.insert(name.into(), Property {
-                siid, piid, readable: true, writable: ["on", "mode", "targetTemp", "eco", "heater", "dryer", "sleep", "favoriteOn", "fanLevel", "horizontalSwing", "verticalSwing", "windDirection", "windSensation", "verticalPos", "horizontalPos", "buzzer", "light", "lightBright", "coolingEffect", "heatingEffect", "fanPercent"].contains(&name),
-                format: published.and_then(|prop| prop["format"].as_str()).unwrap_or(if boolean { "bool" } else { "float" }).into(),
-                range: published.and_then(property_range).or_else(|| (name == "targetTemp").then_some([16.0,31.0,0.5])),
-                choices: choices.iter().map(|(v,n)| (*v, (*n).into())).collect(),
-            });
-        }
-        profile
-    }
-
-    pub fn parse(model: &str, spec: &Value) -> Result<Self, String> {
-        if kind(spec) != "air-conditioner" { return Err("该型号不是 MIoT 空调设备".into()); }
-        let mut profile = Self { model: model.into(), description: spec["description"].as_str().unwrap_or("米家空调").into(), spec_status: spec["status"].as_str().unwrap_or("unknown").into(), ..Self::default() };
-        for service in spec["services"].as_array().into_iter().flatten() {
-            for prop in service["properties"].as_array().into_iter().flatten() {
-                let name = match (kind(service), kind(prop)) {
-                    ("air-conditioner", "on") => "on",
-                    ("air-conditioner", "mode") => "mode",
-                    ("air-conditioner", "target-temperature") => "targetTemp",
-                    ("air-conditioner", "fault") => "fault",
-                    ("air-conditioner", "eco") => "eco",
-                    ("air-conditioner", "heater") => "heater",
-                    ("air-conditioner", "dryer") => "dryer",
-                    ("air-conditioner", "sleep-mode") => "sleep",
-                    ("air-conditioner" | "fan-control", "fan-level") => "fanLevel",
-                    ("air-conditioner" | "fan-control", "horizontal-swing") => "horizontalSwing",
-                    ("air-conditioner" | "fan-control", "vertical-swing") => "verticalSwing",
-                    ("environment", "temperature") => "roomTemp",
-                    ("environment", "relative-humidity") => "indoorHumidity",
-                    ("indicator-light", "on") => "light",
-                    ("alarm", "alarm") => "buzzer",
-                    // Vendor extensions deliberately limited to the verified family.
-                    ("electricity", "electricity") if model.starts_with("xiaomi.") => "electricity",
-                    ("maintenance", "running-duration") if model.starts_with("xiaomi.") => "runDuration",
-                    _ => continue,
-                };
-                let Some(siid) = service["iid"].as_u64().and_then(|v| u16::try_from(v).ok()).filter(|v| *v > 0) else { continue };
-                let Some(piid) = prop["iid"].as_u64().and_then(|v| u16::try_from(v).ok()).filter(|v| *v > 0) else { continue };
-                let access = |mode: &str| prop["access"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(mode)));
-                let format = prop["format"].as_str().unwrap_or("").to_string();
-                if ["on", "eco", "heater", "dryer", "sleep", "horizontalSwing", "verticalSwing", "light", "buzzer"].contains(&name) && format != "bool" { continue; }
-                let range = property_range(prop);
-                let mut choices: Vec<_> = prop["value-list"].as_array().into_iter().flatten().filter_map(|c| {
-                    Some((c["value"].as_i64()?, label(c["description"].as_str().unwrap_or(""))))
-                }).collect();
-                if choices.is_empty() && name == "fanLevel" {
-                    if let Some([min, max, step]) = range {
-                        if (max-min)/step <= 20.0 && step.fract() == 0.0 && min.fract() == 0.0 {
-                            choices = (0..=((max-min)/step) as i64).map(|i| {
-                                let v = min as i64 + i * step as i64;
-                                (v, if v == 0 { "自动".into() } else { v.to_string() })
-                            }).collect();
-                        }
-                    }
-                }
-                if name == "fanLevel" && profile.properties.contains_key(name) {
-                    if range.is_some() && choices.is_empty() {
-                        profile.properties.entry("fanPercent".into()).or_insert(Property { siid, piid, readable: access("read"), writable: access("write"), format, range, choices });
-                    }
-                    continue;
-                }
-                profile.properties.entry(name.into()).or_insert(Property { siid, piid, readable: access("read"), writable: access("write"), format, range, choices });
-            }
-        }
-        if !profile.properties.get("on").is_some_and(|p| p.readable && p.writable)
-            || !profile.properties.get("targetTemp").is_some_and(|p| p.readable && p.writable && p.range.is_some()
-                && (p.format == "float" || integer_format(&p.format).is_some())) {
-            return Err("该型号未公开可安全读写的开关和目标温度规格".into());
-        }
-        if let Some(mode) = profile.properties.get_mut("mode") {
-            if mode.choices.is_empty() { mode.writable = false; }
-        }
-        Ok(profile)
+        bundled_profile(miot::EXPECT_MODEL).expect("missing bundled legacy profile")
     }
 
     pub fn writable(&self, name: &str) -> bool { self.properties.get(name).is_some_and(|p| p.writable) }
@@ -208,12 +124,6 @@ impl Profile {
     }
 }
 
-fn label(name: &str) -> String {
-    match name.to_lowercase().as_str() {
-        "cool" | "cooling" => "制冷", "heat" | "heating" => "制热", "dry" => "除湿", "fan" => "送风", "auto" | "automatic" => "自动", "low" => "低速", "medium" | "mid" => "中速", "high" => "高速", "silent" | "quiet" => "静音", "turbo" => "强劲", _ => name,
-    }.to_string()
-}
-
 fn fetch(agent: &ureq::Agent, url: &str) -> Result<Value,String> {
     let response = agent.get(url).call().map_err(|e| e.to_string())?;
     let data = crate::io_limits::read(response.into_reader(), crate::io_limits::SPEC_BYTES).map_err(|e| e.to_string())?;
@@ -245,10 +155,9 @@ fn select_catalog_spec<'a>(index: &'a Value, model: &str) -> Option<(&'a Value, 
 }
 
 pub fn load(model: &str, directory: &Path, proxy: Option<&str>) -> Result<Profile,String> {
-    if model == miot::EXPECT_MODEL { return Ok(Profile::legacy()); }
     if model.is_empty() || model.len() > 128 || !model.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_') { return Err("设备型号缺失或无效，请重新扫码选择空调".into()); }
-    if let Some(spec) = bundled_specs().get(model) {
-        if let Ok(profile) = Profile::parse(model, spec) { return Ok(profile.without_unverified_mode(false)); }
+    if let Some(profile) = bundled_profile(model) {
+        return Ok(profile.without_unverified_mode(false));
     }
     let cache = directory.join("miot-spec-cache").join(format!("{model}.json"));
     if let Ok(data) = crate::io_limits::read_file(&cache, crate::io_limits::SPEC_BYTES) {
@@ -292,6 +201,7 @@ pub fn bundled_specs() -> &'static Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::spec::kind;
 
     #[test]
     fn legacy_profile_rejects_values_outside_the_published_numeric_contract() {
@@ -447,23 +357,28 @@ mod tests {
 
     #[test]
     fn all_bundled_specs_are_parsed_without_model_guessing() {
-        let mut supported = 0;
+        assert!(bundled_profile("unknown.model").is_none());
         for (model, spec) in bundled_specs().as_object().unwrap() {
-            match Profile::parse(model,spec) {
-                Ok(p) => {
-                    supported += 1;
-                    let [min,max,step] = p.temperature_range();
-                    assert!(min < max && step > 0.0);
-                    assert!(p.validate("on", &json!(true)).is_ok());
-                    let value = p.snap_temperature(26.5);
-                    assert!(p.validate("targetTemp", &json!(value)).is_ok(), "{model}: {value}");
-                    assert!(p.validate("targetTemp", &json!(max+step)).is_err());
-                    println!("supported: {model}; temperature {min}..{max}/{step}");
+            let parsed = Profile::parse(model, spec).unwrap();
+            let compiled = bundled_profile(model).expect("missing compiled profile");
+            if model == miot::EXPECT_MODEL {
+                assert_eq!(compiled.properties.len(), miot::PROPS.len());
+                for &(name, address) in miot::PROPS {
+                    assert_eq!(compiled.addr(name), Some(address), "{model} {name}");
                 }
-                Err(error) => println!("unsupported: {model}: {error}"),
+                assert_eq!(compiled.temperature_range(), parsed.temperature_range());
+            } else {
+                assert_eq!(compiled, parsed, "{model}");
             }
+            let p = load(model, Path::new("."), None).unwrap();
+            assert_eq!(p, compiled.without_unverified_mode(false), "{model}");
+            let [min, max, step] = p.temperature_range();
+            assert!(min < max && step > 0.0);
+            assert!(p.validate("on", &json!(true)).is_ok());
+            let value = p.snap_temperature(26.5);
+            assert!(p.validate("targetTemp", &json!(value)).is_ok(), "{model}: {value}");
+            assert!(p.validate("targetTemp", &json!(max + step)).is_err());
         }
-        assert_eq!(supported, bundled_specs().as_object().unwrap().len());
     }
 
     #[test]
