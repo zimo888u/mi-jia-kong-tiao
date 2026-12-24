@@ -1,5 +1,7 @@
 //! Regression coverage for the two audit reports. All identities are synthetic.
-use crate::{cloud::CloudSession, credentials::*, controller::{Controller, PropValue}, profile::Profile};
+#[cfg(windows)]
+use crate::controller::Controller;
+use crate::{cloud::CloudSession, credentials::*, controller::PropValue, profile::Profile};
 use serde_json::json;
 
 struct Scratch(std::path::PathBuf);
@@ -21,6 +23,7 @@ fn session(id: &str) -> CloudSession {
     CloudSession { username: id.into(), user_id: id.into(),
         ssecurity: "MDEyMzQ1Njc4OWFiY2RlZg==".into(), service_token: format!("token-{id}").into(), ..Default::default() }
 }
+#[cfg(windows)]
 fn device(did: &str) -> DeviceInfo {
     DeviceInfo { did: did.into(), model: Some(crate::miot::EXPECT_MODEL.into()), ..Default::default() }
 }

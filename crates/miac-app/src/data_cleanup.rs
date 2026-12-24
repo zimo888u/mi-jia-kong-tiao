@@ -2,13 +2,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use miac_core::credentials::FILE_SETTINGS;
 
 const APP_DIR: &str = "米家空调";
+#[cfg(windows)]
 const REGISTRY_KEYS: [&str; 1] = [r"Software\米家空调"];
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 thread_local! {
     static AFTER_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = const { std::cell::RefCell::new(None) };
 }
@@ -17,6 +18,7 @@ thread_local! {
 struct CleanupReport {
     files: usize,
     directories: usize,
+    #[cfg(windows)]
     registry_keys: usize,
     failures: Vec<String>,
 }
@@ -26,6 +28,7 @@ impl CleanupReport {
         self.failures.push(format!("{}：{error}", path.display()));
     }
 
+    #[cfg(windows)]
     fn message(&self) -> String {
         let counts = format!("已删除 {} 个文件、{} 个缓存目录和 {} 个注册表项。", self.files, self.directories, self.registry_keys);
         if self.failures.is_empty() {
@@ -42,6 +45,7 @@ struct CleanupPlan {
 }
 
 impl CleanupPlan {
+    #[cfg(windows)]
     fn current() -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
         let data_dirs: Vec<_> = ["APPDATA", "LOCALAPPDATA"].iter()

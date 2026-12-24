@@ -53,10 +53,10 @@ fn fresh_audit_warning_is_visible_without_a_background_refresh() {
         switching_since: None, pending_writes: pending_writes::PendingWrites::default(),
         last_snapshot_error: None, ui: ui.clone_strong(), settings: Settings::default(),
         settings_writer: settings_writer::SettingsWriter::spawn(creds.clone()),
-        login: login_ui::LoginWorker::spawn(creds.clone()), creds, started: Instant::now(), log: vec![], toasts: vec![],
+        login: login_ui::LoginWorker::spawn(creds.clone()), creds, started: Instant::now(), log: vec![], log_dirty: Cell::new(true), toasts: vec![],
         props: vec![], connected: false, not_ready_reason: String::new(), link_label: String::new(), last_update: None,
-        snapshot_in_flight: false, target_temp: TargetTempState::default(), diag: vec![], thermometer: None,
-        maintenance: None, power: None, raw_result: None, selected_prop: 0, power_on_in_flight: None,
+        snapshot_in_flight: false, target_temp: TargetTempState::default(), thermometer: None,
+        maintenance: None, power: None, selected_prop: 0, power_on_in_flight: None,
         login_open: false, cloud_login_required: false, login_state: 0, login_qr: None, login_status: String::new(),
         login_error: String::new(), login_seconds: 0, login_expires: None, login_devices: vec![], repaint_ticks: 0,
     };
@@ -178,6 +178,33 @@ fn fresh_audit_warning_is_visible_without_a_background_refresh() {
         a.handle_events(vec![Event::Stopped { reason:"synthetic stopped worker".into() }], &worker);
         assert!(!a.connected);
         assert!(a.not_ready_reason.contains("stopped worker"));
+    }
+    {
+        let mut a = app.borrow_mut();
+        a.connected = true;
+        a.handle_events(vec![
+            Event::Snapshot(Box::new(miac_core::controller::Snapshot {
+                link: None,
+                status: vec![("on", PropValue::Ok(true.into()))],
+                fault: miot::fault_info(Some(0)),
+            })),
+            Event::Diag(vec![("roomTemp", PropValue::Ok(24.into()))]),
+            Event::RawValue { siid: 2, piid: 1, value: PropValue::Ok(true.into()) },
+        ], &worker);
+        a.refresh_view();
+        let diagnostics = ui.get_diag_values();
+        let properties = ui.get_all_props();
+        assert_eq!(diagnostics.row_data(0).unwrap().as_str(), "24");
+        assert_eq!(properties.row_data(0).unwrap().as_str(), "on = true");
+        assert_eq!(ui.get_raw_out().as_str(), "2.1 = true");
+        a.refresh_view();
+        assert!(ui.get_diag_values() == diagnostics);
+        assert!(ui.get_all_props() == properties);
+        a.clear_readings();
+        a.refresh_view();
+        assert_eq!(ui.get_diag_values().row_count(), 0);
+        assert_eq!(ui.get_all_props().row_count(), 0);
+        assert_eq!(ui.get_raw_out().as_str(), "—");
     }
     drop(app);
     assert!(weak_app.upgrade().is_none(), "callback wiring must release App while the window still exists");

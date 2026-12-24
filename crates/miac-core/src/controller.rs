@@ -256,8 +256,11 @@ impl Controller {
     }
 
     pub fn thermometer_device(&self) -> Option<ThermometerInfo> {
-        self.login_state.clone().or_else(|| self.creds.read_login()).map(|state| state.thermometer)
-            .filter(|sensor| !sensor.did.is_empty())
+        let sensor = match &self.login_state {
+            Some(state) => state.thermometer.clone(),
+            None => self.creds.read_login()?.thermometer,
+        };
+        (!sensor.did.trim().is_empty()).then_some(sensor)
     }
 
     pub fn has_cloud_session(&self) -> bool {
@@ -280,6 +283,7 @@ impl Controller {
         // reload must not leave an old connection available for later writes.
         self.dispose();
         self.device = None;
+        self.login_state = None;
         self.profile = crate::profile::Profile::default();
         let state = self.creds.read_login()
             .ok_or_else(|| ControllerError("还没有设备信息，请先登录米家账号完成设备设置。".into()))?;
@@ -436,19 +440,10 @@ impl Controller {
 
     /// 批量读取，返回按请求顺序排列的结果。
     pub fn read_props(&mut self, names: &[&str]) -> Result<Vec<(&'static str, PropValue)>, ControllerError> {
-        let did = self.device.as_ref().map(|d| d.did.clone()).unwrap_or_default();
-
-        // 名字要转成 'static 供界面用：这里要求调用方传的属性名都来自属性表
-        let mut addrs = Vec::with_capacity(names.len());
-        for n in names {
-            if let Some(p) = self.profile.properties.get(*n).filter(|p| p.readable) {
-                addrs.push((*n, (p.siid, p.piid)));
-            }
-        }
-
-        let params: Vec<Value> = addrs
-            .iter()
-            .map(|(_, (siid, piid))| json!({ "did": did, "siid": siid, "piid": piid }))
+        let did = self.device.as_ref().map(|d| d.did.as_str()).unwrap_or_default();
+        let params: Vec<_> = names.iter()
+            .filter_map(|name| self.profile.properties.get(*name).filter(|p| p.readable))
+            .map(|p| json!({ "did": did, "siid": p.siid, "piid": p.piid }))
             .collect();
         let arr = read_property_batches(&params, |batch| self.rpc("get_properties", Value::Array(batch.to_vec())))?;
         Ok(property_read_results(&self.profile, names, &arr))
@@ -668,48 +663,25 @@ impl Controller {
         // 设备刚开机、或此前的开机指令尚在生效时，都会短暂拒绝温度写入。
         // 即使本次调用读到 on=true，也给 -5000 相同的重试窗口。
         let attempts = 6;
-        let mut last_err = None;
         for attempt in 1..=attempts {
             if turned_on || attempt > 1 {
                 std::thread::sleep(Duration::from_millis(500));
             }
             match self.set_temp(t) {
                 Ok(()) => return Ok((turned_on, t)),
-                Err(e) => {
-                    // 刚开机时压缩机有保护延时，设备可能还没接受温度写入
-                    let may_still_start = e.0.contains("-5000");
-                    if !may_still_start || attempt == attempts {
-                        last_err = Some(e);
-                        break;
-                    }
-                    last_err = Some(e);
-                }
+                Err(e) if attempt < attempts && e.0.contains("-5000") => continue,
+                Err(e) => return Err(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| ControllerError("应用温度预设失败".into())))
+        unreachable!("the final attempt always returns")
     }
 
     // ── 数据读取 ────────────────────────────────────────────────
 
     /// 状态快照：空调状态 + 故障解读。
     pub fn snapshot(&mut self) -> Result<Snapshot, ControllerError> {
-        let mut names = snapshot_property_names(&self.profile);
-        // Read the safety-critical switch and temperature first. A vendor-only
-        // diagnostic or energy property must not hide the actual power state.
-        let mut status = self.read_props(&["on", "targetTemp"])?;
-        confirmed_power_state(&status)?;
-        names.retain(|name| !["on", "targetTemp"].contains(name));
-        match self.read_props(&names) {
-            Ok(extra) => status.extend(extra),
-            Err(error) => {
-                eprintln!("[状态] 可选属性读取失败：{error}");
-                for name in names {
-                    if let Some((known, _)) = miot::PROPS.iter().find(|(known, _)| *known == name) {
-                        status.push((*known, PropValue::Missing));
-                    }
-                }
-            }
-        }
+        let names = snapshot_property_names(&self.profile);
+        let status = snapshot_status(names, |batch| self.read_props(batch))?;
         Ok(Snapshot {
             link: self.link,
             fault: profile_fault_info(&self.profile, &status),
@@ -841,16 +813,12 @@ impl Controller {
         if self.profile.model != miot::EXPECT_MODEL {
             return Err(ControllerError("该型号暂不支持历史电量统计；实时读数见控制台".into()));
         }
-        let dev = self
-            .device
-            .clone()
-            .ok_or_else(|| ControllerError("还没有设备信息".into()))?;
-        let session = self
-            .creds
-            .read_session()
-            .filter(|s| s.ready())
-            .ok_or_else(|| ControllerError("需要米家云会话，请重新登录米家账号".into()))?;
-        let cloud = CloudClient::new(session, self.proxy.clone());
+        let state = self.login_state.as_ref().ok_or_else(|| ControllerError("还没有设备信息".into()))?;
+        let dev = &state.device;
+        if !state.session.ready() {
+            return Err(ControllerError("需要米家云会话，请重新登录米家账号".into()));
+        }
+        let cloud = CloudClient::new(state.session.clone(), self.proxy.clone());
 
         let (year, month, day, days_in_month, first_weekday) = today_parts();
         let now = std::time::SystemTime::now()
@@ -987,6 +955,26 @@ fn snapshot_property_names(profile: &crate::profile::Profile) -> Vec<&'static st
     }
     if profile.model != miot::EXPECT_MODEL { names.push("fault"); }
     names
+}
+
+fn snapshot_status(
+    mut names: Vec<&'static str>,
+    mut read: impl FnMut(&[&str]) -> Result<Vec<(&'static str, PropValue)>, ControllerError>,
+) -> Result<Vec<(&'static str, PropValue)>, ControllerError> {
+    // Keep the safety-critical power and temperature separate from optional
+    // diagnostics. Session expiry must reach the worker even on a later batch.
+    let mut status = read(&["on", "targetTemp"])?;
+    confirmed_power_state(&status)?;
+    names.retain(|name| !matches!(*name, "on" | "targetTemp"));
+    match read(&names) {
+        Ok(extra) => status.extend(extra),
+        Err(error) if error.requires_cloud_login() => return Err(error),
+        Err(error) => {
+            eprintln!("[状态] 可选属性读取失败：{error}");
+            status.extend(names.into_iter().map(|name| (name, PropValue::Missing)));
+        }
+    }
+    Ok(status)
 }
 
 fn property_read_results(
@@ -1260,6 +1248,23 @@ mod tests {
         assert_eq!(controller.local.as_ref().unwrap().addr().ip().to_string(), "127.0.0.2");
         assert!(!controller.local.as_ref().unwrap().is_handshaked());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn optional_snapshot_reads_only_suppress_ordinary_failures() {
+        let snapshot = |error: ControllerError| {
+            snapshot_status(vec!["on", "targetTemp", "mode"], |names| {
+                if names == ["on", "targetTemp"] {
+                    Ok(vec![("on", PropValue::Ok(json!(true)))])
+                } else {
+                    assert_eq!(names, ["mode"]);
+                    Err(error.clone())
+                }
+            })
+        };
+        let status = snapshot(ControllerError("timeout".into())).unwrap();
+        assert_eq!(status, [("on", PropValue::Ok(json!(true))), ("mode", PropValue::Missing)]);
+        assert!(snapshot(cloud::CloudError::SessionExpired.into()).unwrap_err().requires_cloud_login());
     }
 
     #[test]

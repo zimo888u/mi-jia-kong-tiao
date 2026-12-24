@@ -47,7 +47,7 @@ mod single_instance;
 /// 扫码登录的界面粘合层（第 3 阶段）。
 mod login_ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -94,6 +94,7 @@ struct App {
     settings_writer: settings_writer::SettingsWriter,
     started: Instant,
     log: Vec<String>,
+    log_dirty: Cell<bool>,
     toasts: Vec<Toast>,
     /// 当前状态快照里的属性值（属性名 → 值）
     props: Vec<(&'static str, PropValue)>,
@@ -108,16 +109,12 @@ struct App {
     snapshot_in_flight: bool,
     /// 温度轮盘的本地乐观值、去抖输入和写入在途状态。
     target_temp: TargetTempState,
-    /// 诊断数据
-    diag: Vec<(&'static str, PropValue)>,
     /// 温湿度计
     thermometer: Option<miac_core::controller::ThermometerReading>,
     /// 自清洁/维护
     maintenance: Option<(Vec<(&'static str, PropValue)>, bool)>,
     /// 耗电日历（来自 PowerStats 事件，可能很慢，所以单独缓存）
     power: Option<miac_core::controller::PowerStats>,
-    /// 原始属性读取结果
-    raw_result: Option<(u16, u16, PropValue)>,
     /// 选中要读写的属性名索引（高级页）
     selected_prop: usize,
     /// 普通开关机指令的目标值，用来在成功开机后安全应用关机期间暂存的温度。
@@ -188,6 +185,7 @@ impl App {
             settings,
             started: Instant::now(),
             log: Vec::new(),
+            log_dirty: Cell::new(true),
             toasts: Vec::new(),
             props: Vec::new(),
             connected: false,
@@ -196,11 +194,9 @@ impl App {
             last_update: None,
             snapshot_in_flight: false,
             target_temp: TargetTempState::default(),
-            diag: Vec::new(),
             thermometer: None,
             maintenance: None,
             power: None,
-            raw_result: None,
             selected_prop: 0,
             power_on_in_flight: None,
             repaint_ticks: 0,
@@ -252,6 +248,7 @@ impl App {
             a.ui.set_auto_refresh(auto);
             // 预设温度：迁移/设置里读到的值直接反映到界面按钮
             a.push_presets();
+            a.push_power();
         }
 
         App::wire_callbacks(&app, worker.clone());
@@ -312,7 +309,9 @@ impl App {
         ui.set_transport_text(self.link_label.clone().into());
         ui.set_transport_state(if self.connected { 1 } else { 0 });
         ui.set_clock(clock_text().into());
-        ui.set_log_text(self.log.join("\n").into());
+        if self.log_dirty.replace(false) {
+            ui.set_log_text(self.log.join("\n").into());
+        }
         ui.set_updated_at(
             match self.last_update {
                 Some(t) => format!("{} 秒前更新", t.elapsed().as_secs()),
@@ -320,8 +319,6 @@ impl App {
             }
             .into(),
         );
-
-        self.push_toasts();
 
         // ── 控制台：从快照取真实值 ─────────────────────────────
         let on_state = self.prop_bool("on");
@@ -396,24 +393,6 @@ impl App {
         ui.set_effect_cool(self.prop_i64("coolingEffect").unwrap_or(0) as i32);
         ui.set_effect_heat(self.prop_i64("heatingEffect").unwrap_or(0) as i32);
 
-        // 诊断页
-        let labels: Vec<slint::SharedString> = self
-            .diag
-            .iter()
-            .map(|(n, _)| slint::SharedString::from(diagnostic_label(n)))
-            .collect();
-        let (values, units): (Vec<slint::SharedString>, Vec<slint::SharedString>) = self
-            .diag
-            .iter()
-            .map(|(name, value)| {
-                let text = value.display();
-                (slint::SharedString::from(text.as_str()), slint::SharedString::from(diagnostic_unit(name, &text)))
-            })
-            .unzip();
-        ui.set_diag_labels(ModelRc::new(VecModel::from(labels)));
-        ui.set_diag_values(ModelRc::new(VecModel::from(values)));
-        ui.set_diag_units(ModelRc::new(VecModel::from(units)));
-
         if let Some((values, _)) = self.maintenance.as_ref() {
             let get = |name: &str| {
                 values
@@ -436,8 +415,8 @@ impl App {
             .map(|(siid, piid)| format!("{siid}.{piid}")).unwrap_or_else(|| "—".into()).into());
         let fault = miac_core::controller::profile_fault_info(&self.profile, &self.props);
         ui.set_fault_known(miac_core::controller::profile_fault_value(&self.profile, &self.props).is_some());
-        ui.set_fault_badge(fault.badge.clone().unwrap_or_else(|| "—".into()).into());
-        ui.set_fault_text(fault.text.clone().into());
+        ui.set_fault_badge(fault.badge.unwrap_or_else(|| "—".into()).into());
+        ui.set_fault_text(fault.text.into());
         ui.set_fault_clear(fault.clear);
 
         // 扫码登录弹层（第 3 阶段）
@@ -449,6 +428,35 @@ impl App {
         if let Some(img) = self.login_qr.as_ref() {
             ui.set_login_qr(img.clone());
         }
+        let address = self.profile.properties.values().nth(self.selected_prop)
+            .map(|p| format!("{}.{}", p.siid, p.piid))
+            .unwrap_or_else(|| "—".into());
+        ui.set_raw_addr(address.into());
+    }
+
+    // 列表仅在对应数据变化时更新，避免每次调温都重建 Slint 模型。
+    fn push_diag(&self, diag: &[(&str, PropValue)]) {
+        let ui = &self.ui;
+        // 诊断页
+        let labels: Vec<slint::SharedString> = diag
+            .iter()
+            .map(|(n, _)| slint::SharedString::from(diagnostic_label(n)))
+            .collect();
+        let (values, units): (Vec<slint::SharedString>, Vec<slint::SharedString>) = diag
+            .iter()
+            .map(|(name, value)| {
+                let text = value.display();
+                (slint::SharedString::from(text.as_str()), slint::SharedString::from(diagnostic_unit(name, &text)))
+            })
+            .unzip();
+        ui.set_diag_labels(ModelRc::new(VecModel::from(labels)));
+        ui.set_diag_values(ModelRc::new(VecModel::from(values)));
+        ui.set_diag_units(ModelRc::new(VecModel::from(units)));
+    }
+
+    fn set_login_devices(&mut self, devices: Vec<miac_core::login::CloudDevice>) {
+        self.login_devices = devices;
+        let ui = &self.ui;
         let devs: Vec<LoginDevice> = self
             .login_devices
             .iter()
@@ -470,7 +478,10 @@ impl App {
             })
             .collect();
         ui.set_login_devices(ModelRc::new(VecModel::from(devs)));
+    }
 
+    fn push_props(&self) {
+        let ui = &self.ui;
         // 高级页：全部状态属性
         let all: Vec<slint::SharedString> = self
             .props
@@ -478,19 +489,6 @@ impl App {
             .map(|(n, v)| slint::SharedString::from(format!("{n} = {}", v.display())))
             .collect();
         ui.set_all_props(ModelRc::new(VecModel::from(all)));
-
-        // 高级页：原始属性地址与结果
-        let names: Vec<_> = self.profile.properties.keys().cloned().collect();
-        let selected = names.get(self.selected_prop).cloned().unwrap_or_default();
-        if let Some((siid, piid)) = self.profile.addr(&selected) {
-            ui.set_raw_addr(format!("{siid}.{piid}").into());
-        }
-        if let Some((siid, piid, v)) = self.raw_result.as_ref() {
-            ui.set_raw_out(format!("{siid}.{piid} = {}", v.display()).into());
-        }
-
-        // 电量页（数据由 PowerStats 事件填充）
-        self.push_power();
     }
 
     /// 设备当前是否开机（快照里取；没读到就当关机）。
@@ -591,6 +589,7 @@ impl App {
 
     fn add_log(&mut self, line: impl Into<String>) {
         let line: String = line.into();
+        self.log_dirty.set(true);
         let stamp = self.started.elapsed().as_secs();
         self.log.push(format!("[{stamp:>4}s] {line}"));
         if self.log.len() > 200 {
@@ -658,7 +657,8 @@ impl App {
                 Event::Ready { link, device } => {
                     self.switching_device_id = None;
                     self.switching_since = None;
-                    self.profile = device.profile.clone();
+                    self.push_device_info(&device);
+                    self.profile = device.profile;
                     self.pending_writes.clear();
                     self.target_temp = TargetTempState::default();
                     self.power_on_in_flight = None;
@@ -673,16 +673,7 @@ impl App {
                             if let Err(error) = self.settings_writer.save(&self.settings) { self.toast(3, format!("保存设置失败：{error}")); }
                         }
                         self.active_device_id = device.did.clone();
-                        self.target_temp = TargetTempState::default();
-                        self.props.clear();
-                        self.power = None;
-                        self.diag.clear();
-                        self.maintenance = None;
-                        self.power_on_in_flight = None;
-                        self.raw_result = None;
-                        self.last_update = None;
-                        self.last_snapshot_error = None;
-                        self.snapshot_in_flight = false;
+                        self.clear_readings();
                     }
                     self.selected_prop = 0;
                     self.ui.set_selected_prop(0);
@@ -690,7 +681,7 @@ impl App {
                     worker.acknowledge_connection(device.connection_id);
                     self.not_ready_reason.clear();
                     self.link_label = link.label().to_string();
-                    self.push_device_info(&device);
+                    self.push_power();
                     self.add_log(format!("[通道] 已就绪：{}", link.label()));
                     // 连上就立刻拉一遍数据
                     self.request_snapshot(worker);
@@ -716,16 +707,14 @@ impl App {
                     if let Some(link) = s.link {
                         self.link_label = link.label().to_string();
                     }
-                    self.props = s.status.clone();
+                    self.props = s.status;
+                    self.push_props();
                     self.pending_writes.snapshot(&self.props);
-                    self.fault_from_snapshot(&s);
                     // 旧快照不能解除仍在途的写入；只有设备回读值追上本地
                     // 乐观值后，状态机才会撤掉覆盖。
                     self.target_temp.snapshot(self.prop_f64("targetTemp"), self.profile.temperature_range()[2]);
                 }
-                Event::Diag(v) => {
-                    self.diag = v;
-                }
+                Event::Diag(v) => self.push_diag(&v),
                 Event::Thermometer(t) => {
                     if !t.available {
                         if let Some(r) = &t.reason {
@@ -736,13 +725,15 @@ impl App {
                 }
                 Event::PowerStats(p) => {
                     self.power = Some(*p);
+                    self.push_power();
                 }
                 Event::Maintenance { values, cleaning } => {
                     self.maintenance = Some((values, cleaning));
                 }
                 Event::RawValue { siid, piid, value } => {
-                    self.raw_result = Some((siid, piid, value.clone()));
-                    self.toast(0, format!("{siid}.{piid} = {}", value.display()));
+                    let result = format!("{siid}.{piid} = {}", value.display());
+                    self.ui.set_raw_out(result.as_str().into());
+                    self.toast(0, result);
                 }
                 Event::Wrote { name, ok, error } => {
                     self.pending_writes.complete(&name, ok, Instant::now());
@@ -751,6 +742,7 @@ impl App {
                         if name == "on" {
                             let acknowledged = self.power_on_in_flight.take();
                             acknowledge_power(&mut self.props, acknowledged);
+                            self.push_props();
                             let turned_on = acknowledged == Some(true);
                             if turned_on {
                                 if let Some(temp) = self.settings.pending_temp {
@@ -796,6 +788,7 @@ impl App {
                         if name == "on" {
                             self.power_on_in_flight = None;
                             forget_power_state(&mut self.props);
+                            self.push_props();
                             recover_snapshot = true;
                         }
                         if name == "targetTemp" {
@@ -838,6 +831,7 @@ impl App {
                 Event::CloudLoginRequired => {
                     self.cloud_login_required = true;
                     self.power = None;
+                    self.push_power();
                     self.thermometer = Some(miac_core::controller::ThermometerReading {
                         available: false, name: "温湿度计".into(),
                         temperature: None, humidity: None, battery: None,
@@ -906,7 +900,7 @@ impl App {
                     self.add_log(format!("[登录] 读到 {} 个空调和温湿度计", devs.len()));
                     self.ui.set_login_selected(devs.iter().position(|d| d.looks_like_ac())
                         .map(|i| i as i32).unwrap_or(-1));
-                    self.login_devices = devs;
+                    self.set_login_devices(devs);
                     self.login_state = 3;
                     self.login_status = "请选择空调，温湿度计会自动关联".into();
                 }
@@ -927,16 +921,10 @@ impl App {
                     self.pending_writes.clear();
                     // 旧 DID 留到 Ready，用它判定持久化的待应用温度是否属于新设备。
                     self.profile = miac_core::profile::Profile::default();
-                    self.target_temp = TargetTempState::default();
-                    self.props.clear();
-                    self.power = None;
-                    self.diag.clear();
-                    self.maintenance = None;
-                    self.thermometer = None;
-                    self.raw_result = None;
-                    self.last_update = None;
-                    self.last_snapshot_error = None;
+                    self.clear_readings();
+                    self.push_power();
                     self.snapshot_in_flight = false;
+                    self.target_temp = TargetTempState::default();
                     self.power_on_in_flight = None;
                     self.selected_prop = 0;
                     self.ui.set_selected_prop(0);
@@ -991,9 +979,16 @@ impl App {
         }
     }
 
-    fn fault_from_snapshot(&mut self, s: &miac_core::controller::Snapshot) {
-        // 故障信息在 refresh_view 里由 faultValue 统一算，这里只记日志
-        let _ = s;
+    fn clear_readings(&mut self) {
+        self.props.clear();
+        self.push_props();
+        self.push_diag(&[]);
+        self.power = None;
+        self.maintenance = None;
+        self.thermometer = None;
+        self.ui.set_raw_out("—".into());
+        self.last_update = None;
+        self.last_snapshot_error = None;
     }
 
     fn push_device_info(&self, d: &DeviceSummary) {
@@ -1710,7 +1705,7 @@ impl App {
                 a.login_error.clear();
                 a.login_status = "正在向小米申请二维码…".into();
                 a.login_qr = None;
-                a.login_devices.clear();
+                a.set_login_devices(Vec::new());
                 a.add_log("[登录] 开始扫码登录");
                 a.login.send(login_ui::LoginCmd::Start);
                 a.refresh_view();
@@ -1726,7 +1721,7 @@ impl App {
                 a.login_error.clear();
                 a.login_status.clear();
                 a.login_qr = None;
-                a.login_devices.clear();
+                a.set_login_devices(Vec::new());
                 a.login.send(login_ui::LoginCmd::Cancel);
                 a.add_log("[登录] 已取消");
                 a.refresh_view();
@@ -1775,6 +1770,7 @@ impl App {
                 let idx = i as usize;
                 if idx < a.toasts.len() {
                     a.toasts.remove(idx);
+                    a.push_toasts();
                 }
                 a.refresh_view();
             });
@@ -2087,6 +2083,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 a.expire_toasts();
                 a.check_pending_deadlines();
                 if a.toasts.len() != before {
+                    a.push_toasts();
                     a.refresh_view();
                 } else {
                     a.ui.set_clock(clock_text().into());

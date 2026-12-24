@@ -19,6 +19,8 @@ slint = { workspace = true, features = ["compat-1-2", "backend-winit", "renderer
 # 只解析 PNG，不引入完整图像生态。
 # 版本锁到 0.18：本机代理挂了以后 cargo 无法联网，而本地缓存里正好是这个版本。
 png = "=0.18.1"
+
+[target.'cfg(windows)'.dependencies]
 # 只用来读进程内存（验收指标要量化）与时区偏移；体积小、无额外运行时
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

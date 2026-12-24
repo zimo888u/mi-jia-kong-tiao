@@ -1,6 +1,9 @@
 //! 将界面里保留的本次运行日志导出为 UTF-8 文本，不读取凭据或磁盘日志。
 
-use std::{ffi::OsString, io, os::windows::ffi::OsStringExt, path::{Path, PathBuf}};
+use std::{io, path::{Path, PathBuf}};
+#[cfg(windows)]
+use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::SYSTEMTIME,
     System::SystemInformation::GetLocalTime,
@@ -14,12 +17,19 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(windows)]
 fn local_time() -> SYSTEMTIME {
     let mut time = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut time) };
     time
 }
 
+#[cfg(not(windows))]
+pub fn choose_path() -> Result<Option<PathBuf>, String> {
+    Err("保存对话框目前仅支持 Windows".into())
+}
+
+#[cfg(windows)]
 pub fn choose_path() -> Result<Option<PathBuf>, String> {
     let time = local_time();
     let suggested = format!(
@@ -84,11 +94,16 @@ pub fn save(path: &Path, lines: &[String]) -> io::Result<()> {
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "请保存为 .txt 文件"));
     }
-    let time = local_time();
-    let stamp = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-    );
+    #[cfg(windows)]
+    let stamp = {
+        let time = local_time();
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+        )
+    };
+    #[cfg(not(windows))]
+    let stamp = miac_core::login::now_iso8601();
     std::fs::write(path, format_logs(lines, &stamp))
 }
 
